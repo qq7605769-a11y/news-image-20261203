@@ -3,12 +3,15 @@
 The entry is a finished image held in this repository (entry.png). This
 program copies it, byte for byte, to the output directory. It uses only
 the Python standard library, needs no network, and writes identical
-bytes on every run.
+bytes on every run. Before copying it also verifies the PNG is whole:
+signature, chunk CRCs and the IEND terminator.
 """
 
 import hashlib
 import os
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 SOURCE_NAME = "entry.png"
@@ -43,6 +46,33 @@ def image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def png_whole(data: bytes) -> str | None:
+    """Return an error string if the PNG is not whole, else None."""
+    if data[:8] != PNG_MAGIC:
+        return "not a PNG"
+    pos = 8
+    seen_iend = False
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            return f"chunk {ctype!r} overruns the file"
+        stored = struct.unpack(">I", data[end - 4:end])[0]
+        actual = zlib.crc32(ctype + data[pos + 8:pos + 8 + length]) & 0xFFFFFFFF
+        if stored != actual:
+            return f"chunk {ctype!r} has a bad CRC"
+        if ctype == b"IEND":
+            seen_iend = True
+            if end != len(data):
+                return "trailing bytes after IEND"
+            break
+        pos = end
+    if not seen_iend:
+        return "no IEND chunk"
+    return None
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent
     source = here / SOURCE_NAME
@@ -53,6 +83,12 @@ def main() -> int:
     if data[:3] != JPEG_MAGIC and data[:8] != PNG_MAGIC:
         print(f"error: {source} is not a JPEG or PNG image", file=sys.stderr)
         return 1
+    if data[:8] == PNG_MAGIC:
+        whole_err = png_whole(data)
+        if whole_err is not None:
+            print(f"error: {source} PNG is not whole: {whole_err}",
+                  file=sys.stderr)
+            return 1
     if len(data) > SIZE_LIMIT:
         print(f"error: {source} is {len(data)} bytes, over the 1 MiB limit",
               file=sys.stderr)
