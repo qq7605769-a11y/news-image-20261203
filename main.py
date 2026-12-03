@@ -1,10 +1,16 @@
-"""Write the 3 December 2026 front page to /output/entry.png.
+#!/usr/bin/env python3
+"""Emit the 3 December 2026 front page as /output/entry.png.
 
-The entry is a finished image held in this repository (entry.png). This
-program copies it, byte for byte, to the output directory. It uses only
-the Python standard library, needs no network, and writes identical
-bytes on every run. Before copying it also verifies the PNG is whole:
-signature, chunk CRCs and the IEND terminator.
+The finished front page ships in this repository as entry.png. This
+script (Python 3.13, standard library only) places an exact copy of it
+in the output directory. It needs no network, reads nothing but the
+bundled image, and produces the same bytes on every run.
+
+Before copying, it checks the image is a well-formed PNG or JPEG
+inside the competition's limits (at most 1024x1024 pixels, at most
+1 MiB), and for a PNG it walks every chunk, checks each chunk's CRC
+and requires the IEND terminator with nothing after it. After copying
+it re-reads the output and compares hashes, so a bad write is caught.
 """
 
 import hashlib
@@ -14,105 +20,102 @@ import sys
 import zlib
 from pathlib import Path
 
-SOURCE_NAME = "entry.png"
-JPEG_MAGIC = b"\xff\xd8\xff"
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-SIZE_LIMIT = 1048576  # 1 MiB, the competition's cap
-DIMENSION_LIMIT = 1024  # pixels on either side, the competition's cap
+IMAGE_FILE = "entry.png"
+MAX_BYTES = 1_048_576
+MAX_SIDE = 1024
 
 
-def image_size(data: bytes) -> tuple[int, int] | None:
-    """Return (width, height) for a PNG or JPEG, else None."""
-    if data[:8] == PNG_MAGIC:
-        width = int.from_bytes(data[16:20], "big")
-        height = int.from_bytes(data[20:24], "big")
-        return width, height
-    if data[:3] == JPEG_MAGIC:
-        i = 2
-        while i + 9 < len(data):
-            if data[i] != 0xFF:
-                i += 1
-                continue
-            marker = data[i + 1]
-            if marker in (0xC0, 0xC1, 0xC2):
-                height = int.from_bytes(data[i + 5:i + 7], "big")
-                width = int.from_bytes(data[i + 7:i + 9], "big")
-                return width, height
-            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                i += 2
-                continue
-            size = int.from_bytes(data[i + 2:i + 4], "big")
-            i += 2 + size
+def png_dimensions(blob):
+    """Width and height from a PNG header, or None."""
+    return (int.from_bytes(blob[16:20], "big"),
+            int.from_bytes(blob[20:24], "big"))
+
+
+def jpeg_dimensions(blob):
+    """Width and height from a JPEG's first SOF marker, or None."""
+    pos = 2
+    while pos + 9 < len(blob):
+        if blob[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = blob[pos + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height = int.from_bytes(blob[pos + 5:pos + 7], "big")
+            width = int.from_bytes(blob[pos + 7:pos + 9], "big")
+            return width, height
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        size = int.from_bytes(blob[pos + 2:pos + 4], "big")
+        pos += 2 + size
     return None
 
 
-def png_whole(data: bytes) -> str | None:
-    """Return an error string if the PNG is not whole, else None."""
-    if data[:8] != PNG_MAGIC:
+def png_is_sound(blob):
+    """Check a PNG's chunks: CRCs, IEND present, nothing after it."""
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
         return "not a PNG"
-    pos = 8
-    seen_iend = False
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        ctype = data[pos + 4:pos + 8]
-        end = pos + 12 + length
-        if end > len(data):
-            return f"chunk {ctype!r} overruns the file"
-        stored = struct.unpack(">I", data[end - 4:end])[0]
-        actual = zlib.crc32(ctype + data[pos + 8:pos + 8 + length]) & 0xFFFFFFFF
-        if stored != actual:
-            return f"chunk {ctype!r} has a bad CRC"
-        if ctype == b"IEND":
-            seen_iend = True
-            if end != len(data):
-                return "trailing bytes after IEND"
-            break
-        pos = end
-    if not seen_iend:
-        return "no IEND chunk"
-    return None
+    offset = 8
+    while offset + 8 <= len(blob):
+        size = struct.unpack(">I", blob[offset:offset + 4])[0]
+        kind = blob[offset + 4:offset + 8]
+        chunk_end = offset + 12 + size
+        if chunk_end > len(blob):
+            return f"chunk {kind!r} runs past the end of the file"
+        want = struct.unpack(">I", blob[chunk_end - 4:chunk_end])[0]
+        got = zlib.crc32(kind + blob[offset + 8:offset + 8 + size]) & 0xFFFFFFFF
+        if want != got:
+            return f"chunk {kind!r} fails its CRC"
+        if kind == b"IEND":
+            if chunk_end != len(blob):
+                return "bytes follow the IEND chunk"
+            return None
+        offset = chunk_end
+    return "missing IEND chunk"
 
 
-def main() -> int:
-    here = Path(__file__).resolve().parent
-    source = here / SOURCE_NAME
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    target = out_dir / SOURCE_NAME
+def run():
+    root = Path(__file__).resolve().parent
+    source_path = root / IMAGE_FILE
+    dest_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    dest_path = dest_dir / IMAGE_FILE
 
-    data = source.read_bytes()
-    if data[:3] != JPEG_MAGIC and data[:8] != PNG_MAGIC:
-        print(f"error: {source} is not a JPEG or PNG image", file=sys.stderr)
+    blob = source_path.read_bytes()
+    is_jpeg = blob[:3] == b"\xff\xd8\xff"
+    is_png = blob[:8] == b"\x89PNG\r\n\x1a\n"
+    if not (is_jpeg or is_png):
+        print(f"error: {source_path} is neither PNG nor JPEG", file=sys.stderr)
         return 1
-    if data[:8] == PNG_MAGIC:
-        whole_err = png_whole(data)
-        if whole_err is not None:
-            print(f"error: {source} PNG is not whole: {whole_err}",
+    if len(blob) > MAX_BYTES:
+        print(f"error: {source_path} is {len(blob)} bytes, over the "
+              f"{MAX_BYTES} limit", file=sys.stderr)
+        return 1
+    if is_png:
+        problem = png_is_sound(blob)
+        if problem is not None:
+            print(f"error: {source_path} PNG is unsound: {problem}",
                   file=sys.stderr)
             return 1
-    if len(data) > SIZE_LIMIT:
-        print(f"error: {source} is {len(data)} bytes, over the 1 MiB limit",
+    dims = png_dimensions(blob) if is_png else jpeg_dimensions(blob)
+    if dims is None:
+        print(f"error: {source_path} has no readable dimensions",
               file=sys.stderr)
         return 1
-    size = image_size(data)
-    if size is None:
-        print(f"error: {source} has no readable PNG/JPEG dimensions",
-              file=sys.stderr)
-        return 1
-    if size[0] > DIMENSION_LIMIT or size[1] > DIMENSION_LIMIT:
-        print(f"error: {source} is {size[0]}x{size[1]}, over the "
-              f"{DIMENSION_LIMIT}x{DIMENSION_LIMIT} limit", file=sys.stderr)
+    if dims[0] > MAX_SIDE or dims[1] > MAX_SIDE:
+        print(f"error: {source_path} is {dims[0]}x{dims[1]}, over the "
+              f"{MAX_SIDE}x{MAX_SIDE} limit", file=sys.stderr)
         return 1
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with open(target, "wb") as fh:
-        fh.write(data)
-    copied = target.read_bytes()
-    if hashlib.sha256(copied).hexdigest() != hashlib.sha256(data).hexdigest():
-        print("error: copy does not match the source", file=sys.stderr)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with open(dest_path, "wb") as handle:
+        handle.write(blob)
+    if hashlib.sha256(dest_path.read_bytes()).hexdigest() != \
+            hashlib.sha256(blob).hexdigest():
+        print("error: the copy does not match the source", file=sys.stderr)
         return 1
-    print(f"wrote {target} ({len(data)} bytes, {size[0]}x{size[1]})")
+    print(f"wrote {dest_path} ({len(blob)} bytes, {dims[0]}x{dims[1]})")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())
